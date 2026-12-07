@@ -63,6 +63,21 @@ pub struct ProjectedCrs {
     pub map_zone: Option<String>,
 }
 
+/// Local coordinates around the Nullpunkt (BIMFabrikHH_core `origin_mode`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Origin {
+    /// Nullpunkt `(x, y, z)` in the map CRS. Every written position loses it,
+    /// so the Nullpunktobjekt lands at `(0, 0, 0)`.
+    pub xyz: (f64, f64, f64),
+    /// The Nullpunkt goes into the `IfcSite` placement (`"site"`) instead of
+    /// the `IfcMapConversion` (`"map_conversion"`).
+    pub in_site: bool,
+    /// Nullpunkt as WGS84 `(latitude, longitude)` in degrees for
+    /// `IfcSite.RefLatitude` / `RefLongitude`. There is no PROJ here, so the
+    /// caller computes it.
+    pub ref_lat_lon: Option<(f64, f64)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct WriteOptions {
     pub project_name: String,
@@ -82,6 +97,8 @@ pub struct WriteOptions {
     /// Property sets on the Nullpunktobjekt, written as given.
     /// Empty writes none. Only used with `basepoint`.
     pub basepoint_psets: Vec<Pset>,
+    /// `None` writes map coordinates.
+    pub origin: Option<Origin>,
     /// One spatial IfcBuilding; CityGML buildings are products (Python city model).
     pub city_model: bool,
     /// Hang products on `IfcSite` (no `IfcBuilding`). DGM / BIMFabrik terrain.
@@ -102,6 +119,7 @@ impl Default for WriteOptions {
             basepoint: None,
             basepoint_size: BASEPOINT_SIZE,
             basepoint_psets: Vec::new(),
+            origin: None,
             city_model: false,
             contain_in_site: false,
             progress: false,
@@ -111,6 +129,29 @@ impl Default for WriteOptions {
 
 fn step_opt(value: &Option<String>) -> String {
     value.as_deref().map(step_str).unwrap_or_else(|| "$".into())
+}
+
+/// `IfcCompoundPlaneAngleMeasure` (degrees, minutes, seconds, microseconds).
+///
+/// Rounds to whole microseconds and carries the overflow, so no part reaches
+/// 60 / 1000000 (the IFC rules reject that).
+fn compound_angle(degrees: f64) -> String {
+    let sign = if degrees < 0.0 { -1 } else { 1 };
+    let total = (degrees.abs() * 3_600_000_000.0).round() as i64;
+    let (deg, rest) = (total / 3_600_000_000, total % 3_600_000_000);
+    let (minutes, rest) = (rest / 60_000_000, rest % 60_000_000);
+    let (seconds, micro) = (rest / 1_000_000, rest % 1_000_000);
+    format!(
+        "({},{},{},{})",
+        sign * deg,
+        sign * minutes,
+        sign * seconds,
+        sign * micro
+    )
+}
+
+fn shifted([x, y, z]: [f64; 3], offset: [f64; 3]) -> [f64; 3] {
+    [x - offset[0], y - offset[1], z - offset[2]]
 }
 
 pub fn write_ifc_file(
@@ -272,6 +313,7 @@ fn write_product_geom<W: Write>(
     product: &Product,
     pi: usize,
     styles: bool,
+    offset: [f64; 3],
 ) -> std::io::Result<(u32, Vec<StyledFace>)> {
     let primary = ProductPart {
         vertices: product.vertices.clone(),
@@ -283,10 +325,16 @@ fn write_product_geom<W: Write>(
     let mut parts = vec![primary];
     parts.extend(product.extra.iter().cloned());
 
+    // With a placement the vertices are relative to it, so only the placement moves.
+    let vertex_offset = if product.placement.is_some() {
+        [0.0; 3]
+    } else {
+        offset
+    };
     let mut item_refs = Vec::new();
     let mut layer_hits = Vec::new();
     for part in &parts {
-        let faceset = write_mesh_part(w, id, part, styles)?;
+        let faceset = write_mesh_part(w, id, part, styles, vertex_offset)?;
         item_refs.push(format!("#{faceset}"));
         layer_hits.push(StyledFace {
             faceset,
@@ -296,7 +344,8 @@ fn write_product_geom<W: Write>(
         });
     }
 
-    let place = if let Some([x, y, z]) = product.placement {
+    let place = if let Some(placement) = product.placement {
+        let [x, y, z] = shifted(placement, offset);
         let pt = id.next();
         let axis = id.next();
         let loc = id.next();
@@ -333,6 +382,7 @@ fn write_product_geom<W: Write>(
     Ok((prod, layer_hits))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_element_assembly<W: Write>(
     w: &mut W,
     id: &mut Ids,
@@ -341,8 +391,10 @@ fn write_element_assembly<W: Write>(
     dir_x: u32,
     owner: &str,
     bldg: &BuildingExport,
+    offset: [f64; 3],
 ) -> std::io::Result<u32> {
-    let place = if let Some([x, y, z]) = bldg.placement {
+    let place = if let Some(placement) = bldg.placement {
+        let [x, y, z] = shifted(placement, offset);
         let pt = id.next();
         let axis = id.next();
         let loc = id.next();
@@ -376,12 +428,14 @@ fn write_mesh_part<W: Write>(
     id: &mut Ids,
     part: &ProductPart,
     styles: bool,
+    offset: [f64; 3],
 ) -> std::io::Result<u32> {
     let list = id.next();
     let pts = part
         .vertices
         .iter()
-        .map(|p| {
+        .map(|&p| {
+            let p = shifted(p, offset);
             format!(
                 "({},{},{})",
                 format_real(p[0]),
@@ -591,10 +645,43 @@ fn write_ifc<W: Write>(
         gid = step_str(&ifc_gid("project")),
         name = step_str(&opts.project_name),
     )?;
-    writeln!(w, "#{place}=IFCLOCALPLACEMENT($,#{axis});")?;
+    let origin_xyz = opts.origin.as_ref().map(|o| o.xyz);
+    let offset = origin_xyz.map_or([0.0; 3], |(x, y, z)| [x, y, z]);
+    let site_axis = match &opts.origin {
+        Some(Origin {
+            xyz: (x, y, z),
+            in_site: true,
+            ..
+        }) => {
+            let (pt, site_axis) = (id.next(), id.next());
+            writeln!(
+                w,
+                "#{pt}=IFCCARTESIANPOINT(({},{},{}));",
+                format_real(*x),
+                format_real(*y),
+                format_real(*z),
+            )?;
+            writeln!(
+                w,
+                "#{site_axis}=IFCAXIS2PLACEMENT3D(#{pt},#{dir_z},#{dir_x});"
+            )?;
+            site_axis
+        }
+        _ => axis,
+    };
+    writeln!(w, "#{place}=IFCLOCALPLACEMENT($,#{site_axis});")?;
+    // RefLatitude / RefLongitude / RefElevation: the Nullpunkt the local coordinates start from.
+    let (ref_lat, ref_lon) = opts
+        .origin
+        .as_ref()
+        .and_then(|o| o.ref_lat_lon)
+        .map_or(("$".into(), "$".into()), |(lat, lon)| {
+            (compound_angle(lat), compound_angle(lon))
+        });
+    let ref_elevation = origin_xyz.map_or("$".into(), |(_, _, z)| format_real(z));
     writeln!(
         w,
-        "#{site_id}=IFCSITE({gid},{owner}{name},$,$,#{place},$,$,$,$,$,$,$,$);",
+        "#{site_id}=IFCSITE({gid},{owner}{name},$,$,#{place},$,$,$,{ref_lat},{ref_lon},{ref_elevation},$,$);",
         gid = step_str(&ifc_gid("site")),
         name = step_str(&opts.site_name),
     )?;
@@ -611,9 +698,16 @@ fn write_ifc<W: Write>(
             projection = step_opt(&projected.map_projection),
             zone = step_opt(&projected.map_zone),
         )?;
+        let (e, n, h) = match &opts.origin {
+            Some(o) if !o.in_site => o.xyz,
+            _ => (0.0, 0.0, 0.0),
+        };
         writeln!(
             w,
-            "#{mapconv}=IFCMAPCONVERSION(#{ctx},#{crs},0.,0.,0.,1.,0.,1.);"
+            "#{mapconv}=IFCMAPCONVERSION(#{ctx},#{crs},{},{},{},1.,0.,1.);",
+            format_real(e),
+            format_real(n),
+            format_real(h),
         )?;
     }
     writeln!(
@@ -675,6 +769,7 @@ fn write_ifc<W: Write>(
                 product,
                 pi,
                 opts.styles,
+                offset,
             )?;
             write_psets(w, &mut id, &owner, prod, &product.psets, &product.name)?;
             product_refs.push(format!("#{prod}"));
@@ -697,7 +792,8 @@ fn write_ifc<W: Write>(
             }
         }
         let contained = if bldg.assembly {
-            let asm = write_element_assembly(w, &mut id, place, dir_z, dir_x, &owner, bldg)?;
+            let asm =
+                write_element_assembly(w, &mut id, place, dir_z, dir_x, &owner, bldg, offset)?;
             write_psets(w, &mut id, &owner, asm, &bldg.psets, &bldg.id)?;
             if !product_refs.is_empty() {
                 let rel = id.next();
@@ -748,7 +844,8 @@ fn write_ifc<W: Write>(
         }
     }
 
-    if let Some(xyz) = opts.basepoint {
+    if let Some((x, y, z)) = opts.basepoint {
+        let [x, y, z] = shifted([x, y, z], offset);
         let (bp, body, marks) = write_basepoint(
             w,
             &mut id,
@@ -756,7 +853,7 @@ fn write_ifc<W: Write>(
             place,
             (dir_z, dir_x),
             &owner,
-            xyz,
+            (x, y, z),
             opts.basepoint_size,
             opts.styles,
         )?;
@@ -1140,5 +1237,150 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("IFCCARTESIANPOINT((565000.,5933500.,12.35));"));
         assert!(text.contains("IFCCARTESIANPOINTLIST3D(((-0.5,-0.5,1.),"));
+    }
+
+    #[test]
+    fn compound_angle_carries_rounding() {
+        assert_eq!(compound_angle(53.55), "(53,33,0,0)");
+        assert_eq!(compound_angle(9.999_999_999_9), "(10,0,0,0)");
+        assert_eq!(compound_angle(-0.5), "(0,-30,0,0)");
+        assert_eq!(compound_angle(10.000_000_25), "(10,0,0,900)");
+    }
+
+    const ORIGIN: (f64, f64, f64) = (565000.0, 5934000.0, 10.0);
+
+    fn product(name: &str, vertices: Vec<[f64; 3]>, placement: Option<[f64; 3]>) -> Product {
+        Product {
+            name: name.into(),
+            ifc_type: "IfcBuildingElementProxy".into(),
+            parent: name.into(),
+            vertices,
+            faces: vec![Face::Simple(vec![0, 1, 2])],
+            psets: Vec::new(),
+            color: None,
+            layer: None,
+            transparency: 0.0,
+            extra: Vec::new(),
+            placement,
+        }
+    }
+
+    fn origin_text(origin: Option<Origin>) -> String {
+        let absolute = product(
+            "absolute",
+            vec![
+                [565001.0, 5934002.0, 13.0],
+                [565002.0, 5934002.0, 13.0],
+                [565002.0, 5934003.0, 13.0],
+            ],
+            None,
+        );
+        let placed = product(
+            "placed",
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            Some([565100.0, 5934200.0, 15.0]),
+        );
+        let buildings = [
+            BuildingExport {
+                id: "flat".into(),
+                display_name: "flat".into(),
+                psets: Vec::new(),
+                products: vec![absolute],
+                assembly: false,
+                placement: None,
+            },
+            BuildingExport {
+                id: "asm".into(),
+                display_name: "asm".into(),
+                psets: Vec::new(),
+                products: vec![placed],
+                assembly: true,
+                placement: Some([565300.0, 5934400.0, 20.0]),
+            },
+        ];
+        let opts = WriteOptions {
+            crs: Some(ProjectedCrs {
+                name: "EPSG:25832".into(),
+                description: None,
+                geodetic_datum: "ETRS89".into(),
+                vertical_datum: None,
+                map_projection: None,
+                map_zone: None,
+            }),
+            basepoint: Some(ORIGIN),
+            origin,
+            contain_in_site: true,
+            ..WriteOptions::default()
+        };
+        let mut out = Vec::new();
+        write_ifc(&mut out, &buildings, &opts, "test.ifc").unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn site_line(text: &str) -> &str {
+        text.lines().find(|l| l.contains("=IFCSITE(")).unwrap()
+    }
+
+    #[test]
+    fn no_origin_writes_map_coordinates() {
+        let text = origin_text(None);
+        assert!(text.contains("IFCMAPCONVERSION(#"));
+        assert!(text.contains(",0.,0.,0.,1.,0.,1.);"));
+        assert!(text.contains("((565001.,5934002.,13.),"));
+        assert!(text.contains("IFCCARTESIANPOINT((565100.,5934200.,15.));"));
+        assert!(text.contains("IFCCARTESIANPOINT((565300.,5934400.,20.));"));
+        assert!(text.contains("IFCCARTESIANPOINT((565000.,5934000.,10.));"));
+        assert!(site_line(&text).ends_with(",$,$,$,$,$,$,$,$);"));
+    }
+
+    #[test]
+    fn origin_in_map_conversion_shifts_every_position() {
+        let text = origin_text(Some(Origin {
+            xyz: ORIGIN,
+            in_site: false,
+            ref_lat_lon: Some((53.55, 9.99)),
+        }));
+        assert!(text.contains(",565000.,5934000.,10.,1.,0.,1.);"));
+        assert!(text.contains("((1.,2.,3.),(2.,2.,3.),(2.,3.,3.))"));
+        assert!(text.contains("IFCCARTESIANPOINT((100.,200.,5.));"));
+        assert!(text.contains("IFCCARTESIANPOINT((300.,400.,10.));"));
+        assert!(text.contains("IFCCARTESIANPOINT((0.,0.,0.));"));
+        assert!(!text.contains("IFCCARTESIANPOINT((565000.,5934000.,10.));"));
+        let site = site_line(&text);
+        assert!(
+            site.ends_with(",$,$,$,(53,33,0,0),(9,59,24,0),10.,$,$);"),
+            "{site}"
+        );
+    }
+
+    #[test]
+    fn origin_in_site_places_the_site_at_the_nullpunkt() {
+        let text = origin_text(Some(Origin {
+            xyz: ORIGIN,
+            in_site: true,
+            ref_lat_lon: None,
+        }));
+        assert!(text.contains(",0.,0.,0.,1.,0.,1.);"));
+        assert!(text.contains("((1.,2.,3.),(2.,2.,3.),(2.,3.,3.))"));
+        let site = site_line(&text);
+        assert!(site.ends_with(",$,$,$,$,$,10.,$,$);"), "{site}");
+        let place = site.split(",#").nth(2).unwrap().split(',').next().unwrap();
+        let place_line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("#{place}=")))
+            .unwrap();
+        let axis = place_line.split("#").nth(2).unwrap().trim_end_matches(");");
+        let axis_line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("#{axis}=")))
+            .unwrap();
+        let pt = axis_line
+            .split("(#")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        assert!(text.contains(&format!("#{pt}=IFCCARTESIANPOINT((565000.,5934000.,10.));")));
     }
 }

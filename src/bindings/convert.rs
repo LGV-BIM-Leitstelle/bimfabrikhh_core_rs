@@ -12,7 +12,7 @@ use crate::color::{
     Colors, BASEPOINT_SIZE, BOREHOLE_UNDEFINED_RGB, CROWN_RGB, GROUNDWATER_RGB, TERRAIN_RGB,
     TRUNK_RGB,
 };
-use crate::ifc::{OwnerIdentity, ProjectedCrs};
+use crate::ifc::{Origin, OwnerIdentity, ProjectedCrs};
 use crate::psetspec::{AttrKey, Catalog, PsetSpec, QtyKey, Scope, Value};
 use crate::terrain::{TerrainInput, TERRAIN_LAYER};
 use crate::tree::TreeInput;
@@ -705,6 +705,39 @@ pub fn basepoint_xyz(basepoint: Option<Bound<'_, PyTuple>>) -> PyResult<Option<(
         ));
     }
     Ok(Some((x, y, z)))
+}
+
+/// `origin=(x, y, z)` with `origin_in_site` / `origin_ref_lat_lon` → [`Origin`].
+pub fn origin_from_py(
+    origin: Option<(f64, f64, f64)>,
+    in_site: bool,
+    ref_lat_lon: Option<(f64, f64)>,
+) -> PyResult<Option<Origin>> {
+    let Some((x, y, z)) = origin else {
+        if in_site || ref_lat_lon.is_some() {
+            return Err(PyValueError::new_err(
+                "origin_in_site / origin_ref_lat_lon need origin=(x, y, z)",
+            ));
+        }
+        return Ok(None);
+    };
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        return Err(PyValueError::new_err(
+            "origin coordinates must be finite numbers",
+        ));
+    }
+    if let Some((lat, lon)) = ref_lat_lon {
+        if !((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)) {
+            return Err(PyValueError::new_err(format!(
+                "origin_ref_lat_lon must be WGS84 (latitude, longitude) in degrees, got ({lat}, {lon})"
+            )));
+        }
+    }
+    Ok(Some(Origin {
+        xyz: (x, y, z),
+        in_site,
+        ref_lat_lon,
+    }))
 }
 
 pub fn gml_paths_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
