@@ -14,7 +14,7 @@ use crate::borehole::{solids_to_assemblies, BoreholeSolid};
 use crate::cityjson::{parse_cityjson_json, parse_cityjson_value};
 use crate::color::Colors;
 use crate::geom::{buildings_to_export, ExportConfig};
-use crate::ifc::{write_ifc_file, OwnerIdentity, ProjectedCrs, WriteOptions};
+use crate::ifc::{write_ifc_file, Origin, OwnerIdentity, ProjectedCrs, WriteOptions};
 use crate::parse::{parse_gml_file, BboxUtm};
 use crate::psetspec::{self, PsetSpec, Scope};
 use crate::srs::{
@@ -46,6 +46,8 @@ pub struct ExportOptions {
     pub basepoint_size: f64,
     /// Concrete property sets on the Nullpunktobjekt. Empty writes none.
     pub basepoint_psets: Vec<Pset>,
+    /// Local coordinates around the Nullpunkt. `None` writes map coordinates.
+    pub origin: Option<Origin>,
     /// Empty means the IFC is written without property sets.
     pub psets: Vec<PsetSpec>,
     /// Empty means every product is `IfcBuildingElementProxy`.
@@ -79,6 +81,7 @@ impl ExportOptions {
             basepoint: self.basepoint,
             basepoint_size: self.basepoint_size,
             basepoint_psets: self.basepoint_psets.clone(),
+            origin: self.origin.clone(),
             city_model: is_mesh(&self.mode),
             contain_in_site: false,
             progress: self.progress,

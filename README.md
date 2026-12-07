@@ -132,6 +132,13 @@ local origin of the vertices; their heights are not shifted by `z`. `basepoint_s
 pset (see Property sets). The caller prepares them (BIMFabrikHH_core `basepoint_pset_values`); omit them and the
 Nullpunktobjekt has none.
 
+`origin` (optional, all writers) is the Nullpunkt `(x, y, z)` in the map CRS for local coordinates (BIMFabrikHH_core
+`origin_mode`). Every written position (geometry, placements and `basepoint`) loses it, so the Nullpunktobjekt lands at
+0 / 0 / 0. By default the `IfcMapConversion` holds it (`"map_conversion"`); `origin_in_site=True` puts it into the
+`IfcSite` placement instead and leaves the `IfcMapConversion` at 0 / 0 / 0 (`"site"`). `IfcSite.RefElevation` is `z`;
+`origin_ref_lat_lon=(lat, lon)` (WGS84 degrees, computed by the caller) fills `RefLatitude` / `RefLongitude`. Omit
+`origin` and map coordinates are written.
+
 Rust has no PROJ. To write the buildings in another CRS, pass `transform`: any callable `transform(xs, ys) -> (xs, ys)`,
 e.g. pyproj's `Transformer.transform`. It is called once with the x/y of all kept buildings (after the `bbox_epsg`
 filter); Z is not changed. `crs` and `basepoint` then describe the output CRS:

@@ -358,6 +358,7 @@ mod tests {
             basepoint: Some((565084.16, 5_934_034.654, 0.0)),
             basepoint_size: 8.0,
             basepoint_psets: Vec::new(),
+            origin: None,
             psets: Vec::new(),
             ifc_types: HashMap::new(),
             colors: Colors::Defaults,
